@@ -108,16 +108,38 @@ def create_done_job(kind: str, params: dict, result: dict,
     return job_id
 
 
+def _like_escape(s: str) -> str:
+    """Escape LIKE wildcards so an RSD name with '_' or '%' matches literally."""
+    return s.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def _query_mosaic_jobs_by_rsd(rsd_name: str, *, done_only: bool) -> list[dict]:
+    """Mosaic jobs whose RSD matches `rsd_name`, newest first.
+
+    Matches params.rsd_path (basename or bare) OR result.rsd_name, pushed into
+    SQL via json_extract so only the handful of matching rows are returned
+    instead of scanning every job in Python. The basename match uses a
+    wildcard-escaped LIKE so filenames containing '_' don't over-match.
+    """
+    path_suffix = "%/" + _like_escape(rsd_name)
+    sql = (
+        "SELECT * FROM jobs WHERE kind='mosaic' "
+        + ("AND status='done' " if done_only else "")
+        + "AND ("
+        "  json_extract(params, '$.rsd_path') = ? "
+        "  OR json_extract(params, '$.rsd_path') LIKE ? ESCAPE '\\' "
+        "  OR json_extract(result, '$.rsd_name') = ?"
+        ") ORDER BY created_at DESC"
+    )
+    with connect() as c:
+        rows = c.execute(sql, (rsd_name, path_suffix, rsd_name)).fetchall()
+    return [_row_to_job(r) for r in rows]
+
+
 def find_done_mosaic_by_rsd(rsd_name: str) -> Optional[dict]:
-    """Existing completed mosaic run for this RSD name, if any (idempotent import)."""
-    for j in list_jobs(100000):
-        if (
-            j["kind"] == "mosaic"
-            and j["status"] == "done"
-            and (j.get("params") or {}).get("rsd_path", "").rsplit("/", 1)[-1] == rsd_name
-        ):
-            return j
-    return None
+    """Most recent completed mosaic run for this RSD name, if any."""
+    found = _query_mosaic_jobs_by_rsd(rsd_name, done_only=True)
+    return found[0] if found else None
 
 
 def get_job(job_id: str) -> Optional[dict]:
@@ -132,6 +154,70 @@ def list_jobs(limit: int = 100) -> list[dict]:
             "SELECT * FROM jobs ORDER BY created_at DESC LIMIT ?", (limit,)
         ).fetchall()
     return [_row_to_job(r) for r in rows]
+
+
+def list_done_jobs_by_kind(kind: str, limit: int = 5000) -> list[dict]:
+    """Completed jobs of one kind that produced a result, newest first.
+
+    Lets the map browser (/api/runs, /api/mosaics) load only the rows it will
+    actually return instead of scanning every job of every kind/status — and
+    removes the old 500-row cap that could silently hide older mosaics.
+    """
+    with connect() as c:
+        rows = c.execute(
+            "SELECT * FROM jobs WHERE kind=? AND status='done' "
+            "AND result IS NOT NULL ORDER BY created_at DESC LIMIT ?",
+            (kind, limit),
+        ).fetchall()
+    return [_row_to_job(r) for r in rows]
+
+
+def done_mosaic_rsd_names() -> set[str]:
+    """Set of RSD names that have at least one completed mosaic.
+
+    One query instead of a per-track find_done_mosaic_by_rsd() lookup when
+    computing area coverage. Names come from result.rsd_name or the basename
+    of params.rsd_path.
+    """
+    with connect() as c:
+        rows = c.execute(
+            "SELECT json_extract(params, '$.rsd_path') AS p, "
+            "json_extract(result, '$.rsd_name') AS r "
+            "FROM jobs WHERE kind='mosaic' AND status='done'"
+        ).fetchall()
+    names: set[str] = set()
+    for row in rows:
+        if row["r"]:
+            names.add(row["r"])
+        if row["p"]:
+            names.add(row["p"].rsplit("/", 1)[-1])
+    return names
+
+
+def list_jobs_by_kind(kind: str, limit: int = 100000) -> list[dict]:
+    """All jobs of one kind (any status), newest first."""
+    with connect() as c:
+        rows = c.execute(
+            "SELECT * FROM jobs WHERE kind=? ORDER BY created_at DESC LIMIT ?",
+            (kind, limit),
+        ).fetchall()
+    return [_row_to_job(r) for r in rows]
+
+
+def get_jobs_map(job_ids: list[str]) -> dict[str, dict]:
+    """Fetch many jobs by id in one query, returned as {id: job}.
+
+    Avoids the N+1 of calling get_job() once per area in the area summaries.
+    """
+    ids = [i for i in dict.fromkeys(job_ids) if i]
+    if not ids:
+        return {}
+    placeholders = ",".join("?" * len(ids))
+    with connect() as c:
+        rows = c.execute(
+            f"SELECT * FROM jobs WHERE id IN ({placeholders})", ids
+        ).fetchall()
+    return {r["id"]: _row_to_job(r) for r in rows}
 
 
 def claim_next_queued() -> Optional[dict]:
@@ -167,16 +253,7 @@ def find_mosaic_jobs_by_rsd(rsd_name: str) -> list[dict]:
     Used by the cascade delete: a single uploaded RSD may have been
     mosaicked more than once.
     """
-    out = []
-    for j in list_jobs(100000):
-        if j["kind"] != "mosaic":
-            continue
-        params = j.get("params") or {}
-        result = j.get("result") or {}
-        rsd_param = (params.get("rsd_path") or "").rsplit("/", 1)[-1]
-        if rsd_param == rsd_name or result.get("rsd_name") == rsd_name:
-            out.append(j)
-    return out
+    return _query_mosaic_jobs_by_rsd(rsd_name, done_only=False)
 
 
 def update_job_result(job_id: str, patch: dict) -> bool:

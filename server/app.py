@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import json
+import time
 from pathlib import Path
 
 from fastapi import FastAPI, File, HTTPException, Request, UploadFile
@@ -219,13 +220,38 @@ async def submit_combine(request: Request):
 DEFAULT_BUFFER_M = 30.0
 
 
-def _area_summary(a: dict) -> dict:
-    """Compact row for the table UI."""
+# Cache Path.exists() for COG paths briefly so repeated map loads / area
+# clicks don't re-stat the filesystem (costly when DATA_DIR is a network
+# mount). Short TTL keeps it self-correcting after a delete.
+_EXISTS_TTL = 30.0
+_exists_cache: dict[str, tuple[float, bool]] = {}
+
+
+def _cog_exists(path: str | None) -> bool:
+    if not path:
+        return False
+    now = time.monotonic()
+    hit = _exists_cache.get(path)
+    if hit and now - hit[0] < _EXISTS_TTL:
+        return hit[1]
+    ok = Path(path).exists()
+    _exists_cache[path] = (now, ok)
+    return ok
+
+
+def _area_summary(a: dict, job_by_id: dict | None = None) -> dict:
+    """Compact row for the table UI.
+
+    Pass `job_by_id` (a pre-fetched {id: job} map) when summarizing many areas
+    to avoid an N+1 get_job() per area.
+    """
     cog = None
-    if a.get("mosaic_job_id"):
-        j = db.get_job(a["mosaic_job_id"])
-        if j and (j.get("result") or {}).get("cog"):
-            cog = j["result"]["cog"] if Path(j["result"]["cog"]).exists() else None
+    jid = a.get("mosaic_job_id")
+    if jid:
+        j = job_by_id.get(jid) if job_by_id is not None else db.get_job(jid)
+        cogpath = (j.get("result") or {}).get("cog") if j else None
+        if _cog_exists(cogpath):
+            cog = cogpath
     return {
         "id": a["id"],
         "our_name": a["our_name"],
@@ -315,17 +341,21 @@ async def api_areas_upload(file: UploadFile = File(...)):
 
 
 @app.get("/api/areas", dependencies=[AuthDep])
-async def api_areas_list():
-    return [_area_summary(a) for a in db.list_areas()]
+def api_areas_list():
+    areas = db.list_areas()
+    jmap = db.get_jobs_map([a.get("mosaic_job_id") for a in areas])
+    return [_area_summary(a, jmap) for a in areas]
 
 
 @app.get("/api/areas.geojson", dependencies=[AuthDep])
-async def api_areas_geojson():
+def api_areas_geojson():
     """FeatureCollection for the map. Each feature carries the row id."""
     attention_terms = ("redo", "re-do", "rework", "rescan", "re-scan", "revisit")
+    areas = db.list_areas()
+    jmap = db.get_jobs_map([a.get("mosaic_job_id") for a in areas])
     feats = []
-    for a in db.list_areas():
-        summary = _area_summary(a)
+    for a in areas:
+        summary = _area_summary(a, jmap)
         notes = a.get("notes") or ""
         needs_attention = any(term in notes.lower() for term in attention_terms)
         feats.append({
@@ -344,17 +374,33 @@ async def api_areas_geojson():
     return {"type": "FeatureCollection", "features": feats}
 
 
+# Cache: (buffer_ft, area-state signature) -> FeatureCollection. Areas change
+# rarely, so this turns a per-load shapely/pyproj loop into a dict lookup.
+_buffered_cache: dict[tuple, dict] = {}
+
+
+def _areas_signature(areas: list[dict]) -> tuple:
+    """Cheap fingerprint that changes whenever an area is added/edited/removed."""
+    return tuple((a["id"], a.get("updated_at")) for a in areas)
+
+
 @app.get("/api/areas-buffered.geojson", dependencies=[AuthDep])
-async def api_areas_buffered_geojson(buffer_ft: float = 200.0):
+def api_areas_buffered_geojson(buffer_ft: float = 200.0):
     """Each area buffered by `buffer_ft` (default 200) for a visual hint
     of the clip boundary the deliverable will use. Buffer is computed in
     projected meters (same path as the actual deliverable clip)."""
     from shapely.geometry import mapping
     from .geo import buffer_wgs84
 
+    areas = db.list_areas()
+    key = (float(buffer_ft), _areas_signature(areas))
+    cached = _buffered_cache.get(key)
+    if cached is not None:
+        return cached
+
     buffer_m = float(buffer_ft) * 0.3048
     feats = []
-    for a in db.list_areas():
+    for a in areas:
         if not a.get("geometry"):
             continue
         try:
@@ -370,11 +416,14 @@ async def api_areas_buffered_geojson(buffer_ft: float = 200.0):
             },
             "geometry": mapping(buffered),
         })
-    return {"type": "FeatureCollection", "features": feats}
+    fc = {"type": "FeatureCollection", "features": feats}
+    _buffered_cache.clear()          # only the current area-state is worth keeping
+    _buffered_cache[key] = fc
+    return fc
 
 
 @app.get("/api/areas/{area_id}", dependencies=[AuthDep])
-async def api_area_get(area_id: str):
+def api_area_get(area_id: str):
     a = db.get_area(area_id)
     if not a:
         raise HTTPException(404, "no such area")
@@ -398,7 +447,7 @@ async def api_area_delete(area_id: str):
 
 
 @app.get("/api/areas/{area_id}/coverage", dependencies=[AuthDep])
-async def api_area_coverage(area_id: str, buffer_m: float = DEFAULT_BUFFER_M):
+def api_area_coverage(area_id: str, buffer_m: float = DEFAULT_BUFFER_M):
     """Tracks intersecting this area's polygon buffered by buffer_m meters."""
     from .geo import buffer_wgs84
     from shapely.geometry import shape
@@ -410,6 +459,7 @@ async def api_area_coverage(area_id: str, buffer_m: float = DEFAULT_BUFFER_M):
     clip = prep(buffer_wgs84(a["geometry"], buffer_m))
     inv = TRACKS_DIR / "rsd_tracks.geojson"
     inv_fc = json.loads(inv.read_text()) if inv.exists() else {"features": []}
+    done_names = db.done_mosaic_rsd_names()
     tracks, with_mosaic = [], []
     for f in inv_fc.get("features", []):
         if _track_is_ignored(f):
@@ -424,7 +474,7 @@ async def api_area_coverage(area_id: str, buffer_m: float = DEFAULT_BUFFER_M):
         if not fn:
             continue
         tracks.append(fn)
-        if db.find_done_mosaic_by_rsd(fn):
+        if fn in done_names:
             with_mosaic.append(fn)
     return {"tracks": tracks, "with_mosaic": with_mosaic,
             "total": len(tracks), "buffer_m": buffer_m}
@@ -483,7 +533,7 @@ async def api_deliverable_metadata(job_id: str):
 
 # ---- job status ---------------------------------------------------------
 @app.get("/api/jobs", dependencies=[AuthDep])
-async def api_jobs():
+def api_jobs():
     return jobs and db.list_jobs()
 
 
@@ -514,7 +564,7 @@ async def api_job_events(job_id: str):
 
 # ---- result discovery ---------------------------------------------------
 @app.get("/api/tracks/{file_name}/metadata", dependencies=[AuthDep])
-async def api_track_metadata(file_name: str):
+def api_track_metadata(file_name: str):
     """Per-RSD survey metadata + weather for the track click panel.
 
     Priority:
@@ -557,7 +607,7 @@ async def api_track_metadata(file_name: str):
 
 
 @app.get("/api/tracks", dependencies=[AuthDep])
-async def api_tracks():
+def api_tracks():
     """The track inventory GeoJSON (empty FeatureCollection if none yet)."""
     gj = TRACKS_DIR / "rsd_tracks.geojson"
     if not gj.exists():
@@ -640,7 +690,7 @@ def _dir_size(p: Path) -> int:
 
 
 @app.get("/api/storage", dependencies=[AuthDep])
-async def api_storage():
+def api_storage():
     import shutil
 
     du = shutil.disk_usage(RUNS_DIR)
@@ -650,15 +700,14 @@ async def api_storage():
         if p.is_file() and p.suffix.lower() == ".rsd"
     ]
     runs = []
-    for j in db.list_jobs(100000):
-        if j["kind"] == "mosaic" and j["status"] == "done" and j.get("result"):
-            rd = RUNS_DIR / j["id"]
-            runs.append({
-                "job_id": j["id"],
-                "rsd_name": j["result"].get("rsd_name"),
-                "imported": bool(j["result"].get("imported")),
-                "size": _dir_size(rd) if rd.exists() else 0,
-            })
+    for j in db.list_done_jobs_by_kind("mosaic"):
+        rd = RUNS_DIR / j["id"]
+        runs.append({
+            "job_id": j["id"],
+            "rsd_name": j["result"].get("rsd_name"),
+            "imported": bool(j["result"].get("imported")),
+            "size": _dir_size(rd) if rd.exists() else 0,
+        })
     return {
         "disk": {"total": du.total, "used": du.used, "free": du.free},
         "rsd": {"count": len(rsds), "bytes": sum(r["size"] for r in rsds), "items": rsds},
@@ -788,7 +837,7 @@ def _dir_size_safe(p: Path) -> int:
 
 
 @app.get("/api/files", dependencies=[AuthDep])
-async def api_files():
+def api_files():
     """Everything keyed by RSD name: file presence + tracks + mosaic runs.
 
     One row per unique name. Useful for spotting duplicates and surgically
@@ -819,9 +868,7 @@ async def api_files():
 
     # 3) mosaic runs grouped by RSD
     run_groups: dict[str, list] = {}
-    for j in db.list_jobs(100000):
-        if j["kind"] != "mosaic":
-            continue
+    for j in db.list_jobs_by_kind("mosaic"):
         res = j.get("result") or {}
         params = j.get("params") or {}
         name = (res.get("rsd_name")
@@ -834,8 +881,7 @@ async def api_files():
             "status": j["status"],
             "finished_at": j.get("finished_at"),
             "imported": bool(res.get("imported")),
-            "has_cog": bool(res.get("cog")
-                            and Path(res["cog"]).exists()),
+            "has_cog": bool(_cog_exists(res.get("cog"))),
             "disk_size": _dir_size_safe(rd),
         })
 
@@ -860,42 +906,40 @@ async def api_files():
 
 
 @app.get("/api/runs", dependencies=[AuthDep])
-async def api_runs():
+def api_runs():
     """Completed mosaic runs that produced a COG, keyed for the map browser.
 
     rsd_name lets the frontend link a track feature to its mosaic.
     """
     out = []
-    for j in db.list_jobs(500):
-        if j["kind"] == "mosaic" and j["status"] == "done" and j.get("result"):
-            cog = j["result"].get("cog")
-            if cog and Path(cog).exists():
-                rsd = (j.get("params") or {}).get("rsd_path", "")
-                out.append({
-                    "job_id": j["id"],
-                    "cog": cog,
-                    "rsd_name": Path(rsd).name if rsd else None,
-                    "finished_at": j["finished_at"],
-                })
+    for j in db.list_done_jobs_by_kind("mosaic"):
+        cog = (j.get("result") or {}).get("cog")
+        if cog and _cog_exists(cog):
+            rsd = (j.get("params") or {}).get("rsd_path", "")
+            out.append({
+                "job_id": j["id"],
+                "cog": cog,
+                "rsd_name": Path(rsd).name if rsd else None,
+                "finished_at": j["finished_at"],
+            })
     return out
 
 
 @app.get("/api/mosaics", dependencies=[AuthDep])
-async def api_mosaics():
+def api_mosaics():
     """Completed combine (W2/W3) mosaics, for the map browser."""
     out = []
-    for j in db.list_jobs(500):
-        if j["kind"] == "combine" and j["status"] == "done" and j.get("result"):
-            cog = j["result"].get("cog")
-            if cog and Path(cog).exists():
-                out.append({
-                    "job_id": j["id"],
-                    "cog": cog,
-                    "mode": j["result"].get("mode"),
-                    "rasters": j["result"].get("rasters"),
-                    "sources": j["result"].get("sources"),
-                    "finished_at": j["finished_at"],
-                })
+    for j in db.list_done_jobs_by_kind("combine"):
+        cog = (j.get("result") or {}).get("cog")
+        if cog and _cog_exists(cog):
+            out.append({
+                "job_id": j["id"],
+                "cog": cog,
+                "mode": j["result"].get("mode"),
+                "rasters": j["result"].get("rasters"),
+                "sources": j["result"].get("sources"),
+                "finished_at": j["finished_at"],
+            })
     return out
 
 
