@@ -1402,7 +1402,7 @@ def save_geotiff(data, nav_data, side_sign, pixel_size, filename,
         dst.write(output, 1)
 
 
-def match_side_levels(port_data, star_data, gain_min=0.5, gain_max=2.0):
+def balance_starboard_levels(port_data, star_data, gain_min=0.5, gain_max=2.0):
     """Scale starboard rows so both sides sit at the same median level.
 
     EGN normalizes each side independently, so port and starboard can land
@@ -1445,7 +1445,7 @@ def save_merged_geotiff(port_data, port_nav, star_data, star_nav,
         return
     if (APPLY_SIDE_BALANCE and port_data is not None and star_data is not None
             and len(port_data) and len(star_data)):
-        star_data = match_side_levels(port_data, star_data)
+        star_data = balance_starboard_levels(port_data, star_data)
     print(f"  Mapping merged mosaic to {filename}...")
 
     # Project all nav data
