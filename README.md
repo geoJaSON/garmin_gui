@@ -1,4 +1,5 @@
-# Garmin Sidescan Mosaic Generator
+# Garmin Sidescan Mosaic Generator (Deprecated)
+See https://github.com/geoJaSON/garmin_rsd_to_tif for updated version
 
 Converts Garmin RSD sidescan sonar files into georeferenced GeoTIFF mosaics. Uses [PINGVerter](https://github.com/CameronBodine/PINGVerter) to extract per-ping metadata, then applies a full radiometric and geometric correction pipeline.
 
